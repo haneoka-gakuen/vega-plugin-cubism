@@ -117,7 +117,7 @@ interface Live2DStaticC2 {
   dispose?(): void;
   /** Legacy SDK context-slot storage cleared by deleteBuffer/dispose. */
   glContext?: WebGLRenderingContext[];
-  frameBuffers?: unknown[];
+  frameBuffers?: { framebuffer: WebGLFramebuffer; renderbuffer?: WebGLRenderbuffer; texture?: WebGLTexture }[];
   fTexture?: WebGLTexture[];
 }
 
@@ -198,19 +198,16 @@ const releaseCubism2Context = (sdk: Cubism2RuntimeC2, lease: Cubism2ContextLease
   cubism2ContextLeaseCount = Math.max(0, cubism2ContextLeaseCount - 1);
   if (lease.references === 0) {
     if (cubism2ContextLeases.get(lease.gl) === lease) cubism2ContextLeases.delete(lease.gl);
-    try {
-      if (lease.invalidated || lease.gl.isContextLost()) {
-        // deleteBuffer also submits deleteFramebuffer. Loss already reclaimed
-        // it; drop the legacy slot references without touching old GPU handles.
-        delete sdk.Live2D.frameBuffers?.[lease.id];
-        delete sdk.Live2D.glContext?.[lease.id];
-        delete sdk.Live2D.fTexture?.[lease.id];
-      } else {
-        sdk.Live2D.deleteBuffer?.(lease.id);
-      }
-    } catch {
-      // Models without a clipping context may not have allocated this slot.
+    const mask = sdk.Live2D.frameBuffers?.[lease.id];
+    const texture = sdk.Live2D.fTexture?.[lease.id] ?? mask?.texture;
+    if (!lease.invalidated && !lease.gl.isContextLost()) {
+      if (mask) lease.gl.deleteFramebuffer(mask.framebuffer);
+      if (mask?.renderbuffer) lease.gl.deleteRenderbuffer(mask.renderbuffer);
+      if (texture) lease.gl.deleteTexture(texture);
     }
+    delete sdk.Live2D.frameBuffers?.[lease.id];
+    delete sdk.Live2D.glContext?.[lease.id];
+    delete sdk.Live2D.fTexture?.[lease.id];
   }
   if (cubism2ContextLeaseCount === 0) {
     // `dispose` only clears the legacy runtime's GL arrays. The classic script
@@ -532,8 +529,6 @@ export class Cubism2Model implements StoryCharacterModel {
     // Save the model's authored defaults immediately after loading.
     // Each frame's `loadParam()` below restores this baseline before motion.
     model.saveParam();
-    model.update();
-    this.liveModel = model;
     if (!this.hasExplicitPixelsPerUnit && this.canvasWorldHeight) {
       const canvasHeight = Math.max(0, finiteNumber(model.getCanvasHeight(), 0));
       if (canvasHeight > 0) this.pixelsPerUnitValue = canvasHeight / this.canvasWorldHeight;
@@ -548,6 +543,10 @@ export class Cubism2Model implements StoryCharacterModel {
       this.textures.push(texture);
       model.setTexture(index, texture);
     }
+
+    // update() renders the clipping mask and needs every model texture bound.
+    model.update();
+    this.liveModel = model;
 
     // Physics is optional: a bad/missing upstream JSON must not discard a
     // usable character. With quality disabled, avoid the extra network request.
