@@ -453,18 +453,21 @@ export class CubismModelViewer {
   }
 
   setPartOpacity(id: string, opacity: number): void {
+    this.setPartOpacities({ [id]: opacity });
+  }
+
+  setPartOpacities(values: Readonly<Record<string, number>>): void {
     if (!this.model || this.contextLost || this.renderFaulted) return;
-    try {
-      if (!Number.isFinite(opacity) || !this.parts().some((part) => part.id === id)) return;
-      this.partOpacityOverrides.set(id, Math.max(0, Math.min(1, opacity)));
+    let changed = false;
+    for (const [id, value] of Object.entries(values)) {
+      if (!Number.isFinite(value)) continue;
+      const opacity = Math.max(0, Math.min(1, value));
+      if (this.partOpacityOverrides.get(id) === opacity) continue;
+      this.partOpacityOverrides.set(id, opacity);
       this.model.setPartOpacity(id, opacity);
-      // Part opacities only propagate to drawable opacities inside a core
-      // model update, so re-evaluate instead of just redrawing.
-      this.evaluateWithoutAdvancing();
-    } catch (error) {
-      this.renderFaulted = true;
-      this.onError?.(error);
+      changed = true;
     }
+    if (changed) this.evaluateWithoutAdvancing();
   }
 
   /**
@@ -595,6 +598,22 @@ export class CubismModelViewer {
     this.setLoopMotion(loop ? name : null);
     if (this.paused || this.poseFrozen) return this.seekLoadedMotion(name, 0, loop);
     return this.model.playMotion(name, options.fadeInSeconds);
+  }
+
+  eyePositions(): number[] {
+    const matrix = this.mvp.elements;
+    return (
+      this.model
+        ?.viewerEyeCenters()
+        .flatMap((point) =>
+          point
+            ? [
+                (matrix[0] * point.x + matrix[4] * point.y + matrix[12] + 1) / 2,
+                (1 - matrix[1] * point.x - matrix[5] * point.y - matrix[13]) / 2,
+              ]
+            : [-2, -2],
+        ) ?? [-2, -2, -2, -2]
+    );
   }
 
   capturePart(id: string, size: number): HTMLCanvasElement | null {

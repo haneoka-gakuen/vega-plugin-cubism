@@ -265,6 +265,7 @@ export class AdvCubismModel extends CubismUserModel implements StoryCharacterMod
     if (part == null) return null;
     const core = this._model.getModel();
     const previous = core.parts.opacities.slice();
+    const drawables = core.drawables.opacities.slice();
     try {
       for (let i = part; i >= 0; i = core.parts.parentIndices?.[i] ?? -1) core.parts.opacities[i] = 1;
       this._model.update();
@@ -276,6 +277,8 @@ export class AdvCubismModel extends CubismUserModel implements StoryCharacterMod
       const bounds = this.drawableBounds(true);
       return bounds ? draw(bounds) : null;
     } finally {
+      // Core skips unchanged poses. Restore the temporary drawable mask even when the inputs match.
+      core.drawables.opacities.set(drawables);
       core.parts.opacities.set(previous);
       this._model.update();
     }
@@ -936,6 +939,43 @@ export class AdvCubismModel extends CubismUserModel implements StoryCharacterMod
     const width = Math.max(0.001, this._model.getCanvasWidth());
     const height = Math.max(0.001, this._model.getCanvasHeight());
     return { x: -width * 0.5, y: -height * 0.5, width, height };
+  }
+
+  private viewerEyes?: [number[], number[]];
+
+  viewerEyeCenters(): ({ x: number; y: number } | null)[] {
+    const core = this._model.getModel();
+    if (!this.viewerEyes) {
+      this.viewerEyes = [[], []];
+      for (let i = 0; i < core.drawables.count; i++) {
+        let part = core.drawables.parentPartIndices[i];
+        while (part >= 0) {
+          const match = /^(?:part)?eye_?([lr])\d*$/i.exec(core.parts.ids[part] ?? "");
+          if (match) {
+            this.viewerEyes[match[1]!.toLowerCase() === "l" ? 0 : 1].push(i);
+            break;
+          }
+          part = core.parts.parentIndices?.[part] ?? -1;
+        }
+      }
+    }
+    return this.viewerEyes.map((indices) => {
+      let left = Infinity,
+        right = -Infinity,
+        bottom = Infinity,
+        top = -Infinity;
+      for (const i of indices) {
+        if (core.drawables.opacities[i] <= 0.001) continue;
+        const points = core.drawables.vertexPositions[i];
+        for (let j = 0; j < points.length; j += 2) {
+          left = Math.min(left, points[j]!);
+          right = Math.max(right, points[j]!);
+          bottom = Math.min(bottom, points[j + 1]!);
+          top = Math.max(top, points[j + 1]!);
+        }
+      }
+      return Number.isFinite(left) ? { x: (left + right) / 2, y: (top + bottom) / 2 } : null;
+    });
   }
 
   framingAnchors(): { head?: { x: number; y: number }; stomach?: { x: number; y: number }; eyeSpan?: number } {

@@ -61,6 +61,7 @@ uniform sampler2D actor,backdrop;
 uniform vec2 size;
 uniform float time,strength,amount[${viewerEffectKeys.length}];
 uniform int direction;
+uniform vec4 eyes;
 uniform vec3 gradientColor,isolateColor,lightColor,rimColor;
 ${viewerEffectKeys.map((key, i) => "#define fx_" + key + " amount[" + i + "]").join("\n")}
 float hash(vec2 p){vec3 q=fract(p.xyx*.1031);q+=dot(q,q.yzx+33.33);return fract((q.x+q.y)*q.z);}
@@ -153,7 +154,18 @@ void main(){
     c+=max(glow.rgb-.52,vec3(0))*fx_bloom;
     c=mix(c,1.-(1.-c)*(1.-glow.rgb),fx_softLight*.55);
   }
-  c+=vec3(.52,.85,1.)*fx_tears*fg.a*smoothstep(.76,.98,lum(c))*max(0.,c.b-c.r)*4.;
+  if(fx_tears>0.){
+    float span=length((eyes.xy-eyes.zw)*aspect);
+    if(span>.001 && span<1.5){
+      for(int i=0;i<2;i++){
+        vec2 d=(p-(i==0?eyes.xy:eyes.zw))*aspect/span;
+        d.y-=.10;
+        float streak=exp(-abs(d.x)*62.-abs(d.y-.18)*5.)*smoothstep(-.02,.03,d.y);
+        float glint=exp(-dot(d,d)*105.);
+        c+=vec3(.42,.78,1.)*fx_tears*fg.a*(streak+glint);
+      }
+    }
+  }
   c*=1.-fx_vignette*smoothstep(.18,.81,radius);
   c+=fx_grain*(hash(gl_FragCoord.xy+floor(time*25.))-.5)*.28;
   c*=1.-fx_scanlines*.28*(.5+.5*cos(gl_FragCoord.y*2.094));
@@ -226,6 +238,7 @@ export class ViewerEffectSurface {
       "strength",
       "direction",
       "amount[0]",
+      "eyes",
       "gradientColor",
       "lightColor",
       "rimColor",
@@ -247,7 +260,13 @@ export class ViewerEffectSurface {
   invalidateBackground() {
     this.background = undefined;
   }
-  draw(model: TexImageSource, background: TexImageSource | null, settings: ViewerEffects, seconds: number) {
+  draw(
+    model: TexImageSource,
+    background: TexImageSource | null,
+    settings: ViewerEffects,
+    seconds: number,
+    eyes?: number[],
+  ) {
     const gl = this.gl,
       loc = (name: string) => this.locations.get(name)!;
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
@@ -260,6 +279,7 @@ export class ViewerEffectSurface {
       this.background = background;
     }
     gl.uniform2f(loc("size"), this.canvas.width, this.canvas.height);
+    gl.uniform4fv(loc("eyes"), eyes ?? [-2, -2, -2, -2]);
     gl.uniform1f(loc("time"), settings.animated === false ? 0 : seconds);
     gl.uniform1f(loc("strength"), settings.strength ?? 1);
     gl.uniform1i(loc("direction"), settings.direction === "radial" ? 2 : settings.direction === "horizontal" ? 1 : 0);
