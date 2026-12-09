@@ -8,7 +8,7 @@ import { CubismFramework } from "../../vendor/cubism/live2dcubismframework";
 import { CubismMatrix44 } from "../../vendor/cubism/math/cubismmatrix44";
 import { CubismUserModel } from "../../vendor/cubism/model/cubismusermodel";
 import type { CubismExpressionMotion } from "../../vendor/cubism/motion/cubismexpressionmotion";
-import type { CubismMotion } from "../../vendor/cubism/motion/cubismmotion";
+import { CubismMotion } from "../../vendor/cubism/motion/cubismmotion";
 import { CubismMotionCurveTarget } from "../../vendor/cubism/motion/cubismmotioninternal";
 import type { CubismMotionQueueEntry } from "../../vendor/cubism/motion/cubismmotionqueueentry";
 import { csmVector } from "../../vendor/cubism/type/csmvector";
@@ -197,6 +197,89 @@ export class AdvCubismModel extends CubismUserModel implements StoryCharacterMod
   private expressionRequestSequence = 0;
   private requestedMotion: CubismPlaybackRequest | null = null;
   private activeMotionName = "";
+  private frozenPhysics = false;
+  private settleViewerPhysics = false;
+
+  setFrozenPhysics(enabled: boolean): void {
+    this.frozenPhysics = enabled;
+  }
+
+  registerViewerMotion(name: string, data: unknown, fadeIn?: number, fadeOut?: number): boolean {
+    if (this.released || !name || !data || typeof data !== "object") return false;
+    const source = data as { Version?: number; Meta?: { Duration?: number }; Curves?: unknown[] };
+    if (source.Version !== 3 || !(Number(source.Meta?.Duration) > 0) || !Array.isArray(source.Curves)) return false;
+    const bytes = new TextEncoder().encode(JSON.stringify(data));
+    const motion = CubismMotion.create(bytes.buffer, bytes.byteLength);
+    motion.setEffectIds(this.eyeBlinkIds, this.lipSyncIds);
+    if (fadeIn !== undefined) motion.setFadeInTime(Math.max(0, fadeIn));
+    if (fadeOut !== undefined) motion.setFadeOutTime(Math.max(0, fadeOut));
+    this.motionFadeInTimes.set(name, motion.getFadeInTime());
+    this.motions.set(name, motion);
+    return true;
+  }
+
+  viewerMotionPlayback(loop: boolean) {
+    const name = this.activeMotionName;
+    const motion = this.motions.get(name);
+    if (!motion) return null;
+    const duration = motion.getLoopDuration();
+    const queue = this._motionManager.getCubismMotionQueueEntries();
+    for (let index = queue.getSize() - 1; index >= 0; index--) {
+      const entry = queue.at(index);
+      if (!entry || entry._motion !== motion || entry.isFinished()) continue;
+      const elapsed = entry.isStarted() ? Math.max(0, this._motionManager._userTimeSeconds - entry.getStartTime()) : 0;
+      return {
+        name,
+        duration,
+        fps: motion._sourceFrameRate || 30,
+        loop,
+        position: loop && duration > 0 ? elapsed % duration : Math.min(duration, elapsed),
+        playing: !this.paused && !this.animationTimeFrozen && !this.motionClockFrozen,
+      };
+    }
+    return { name, duration, fps: motion._sourceFrameRate || 30, loop, position: duration, playing: false };
+  }
+
+  seekViewerMotion(name: string, seconds: number, loop: boolean, frame: CubismParameterFrame): boolean {
+    if (!this.motions.has(name) || !Number.isFinite(seconds)) return false;
+    const paused = this.paused;
+    const frozen = this.animationTimeFrozen;
+    this.paused = false;
+    this.setAnimationTimeFrozen(false);
+    try {
+      this.stopMotions();
+      if (!this.playMotionAt(name, Math.max(0, seconds), 0, { loop })) return false;
+      this.settleViewerPhysics = true;
+      this.update(0, frame);
+      return true;
+    } finally {
+      this.settleViewerPhysics = false;
+      this.paused = paused;
+      this.setAnimationTimeFrozen(frozen);
+    }
+  }
+
+  /** Scope the drawable mask to one synchronous thumbnail draw. */
+  withViewerPart<T>(id: string, draw: (bounds: CubismDrawableBounds) => T): T | null {
+    const part = this.authoredPartIndices.get(id);
+    if (part == null) return null;
+    const core = this._model.getModel();
+    const previous = core.parts.opacities.slice();
+    try {
+      for (let i = part; i >= 0; i = core.parts.parentIndices?.[i] ?? -1) core.parts.opacities[i] = 1;
+      this._model.update();
+      for (let i = 0; i < core.drawables.count; i++) {
+        let parent = core.drawables.parentPartIndices[i];
+        while (parent >= 0 && parent !== part) parent = core.parts.parentIndices?.[parent] ?? -1;
+        if (parent !== part) core.drawables.opacities[i] = 0;
+      }
+      const bounds = this.drawableBounds(true);
+      return bounds ? draw(bounds) : null;
+    } finally {
+      core.parts.opacities.set(previous);
+      this._model.update();
+    }
+  }
   private requestedExpression: CubismPlaybackRequest | null = null;
   private readonly pausedMotionRequest = new PausedCubismRequest<CubismPlaybackRequest>();
   private readonly pausedExpressionRequest = new PausedCubismRequest<CubismPlaybackRequest>();
@@ -548,6 +631,8 @@ export class AdvCubismModel extends CubismUserModel implements StoryCharacterMod
           this.resourceSignal,
         );
         if (this.released || generation !== this.resourceGeneration) return null;
+        const replacement = this.motions.get(name);
+        if (replacement) return replacement;
         const motion = this.loadMotion(
           buffer,
           buffer.byteLength,
@@ -1399,6 +1484,12 @@ export class AdvCubismModel extends CubismUserModel implements StoryCharacterMod
       for (const id in frame.overrides) {
         if (Object.hasOwn(frame.overrides, id)) this.setParameter(id, frame.overrides[id]);
       }
+      if (this.frozenPhysics && deltaSeconds > 0) {
+        this._physics?.evaluate(this._model, Math.min(0.1, deltaSeconds));
+        for (const id in frame.overrides) {
+          if (Object.hasOwn(frame.overrides, id)) this.setParameter(id, frame.overrides[id]);
+        }
+      }
       this._model.update();
       this.updateSerialValue += 1;
       return;
@@ -1484,7 +1575,8 @@ export class AdvCubismModel extends CubismUserModel implements StoryCharacterMod
       else this._model.setParameterValueById(handle, blend.value, 1);
     }
     this._breath?.updateParameters(this._model, effectDelta);
-    this._physics?.evaluate(this._model, effectDelta);
+    if (this.settleViewerPhysics) this._physics?.stabilization(this._model);
+    else this._physics?.evaluate(this._model, effectDelta);
 
     if (overrides) {
       for (const id in overrides) {

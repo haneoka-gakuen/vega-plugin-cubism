@@ -141,6 +141,9 @@ export class CubismModelViewer {
   private breathEnabled = true;
   private eyeBlinkEnabled = true;
   private poseFrozen = false;
+  private posePhysics = false;
+  private readonly customMotions = new Map<string, { data: unknown; fadeIn?: number; fadeOut?: number }>();
+  private partCanvas?: HTMLCanvasElement;
   private clearColor: readonly [number, number, number, number] = [0, 0, 0, 0];
   private readonly playback = new CubismViewerPlaybackState();
   private paused = false;
@@ -160,6 +163,8 @@ export class CubismModelViewer {
     readonly parameters: Readonly<Record<string, number>>;
     readonly parts: readonly CubismPartValue[];
     readonly loopMotionName: string;
+    readonly motions: Map<string, { data: unknown; fadeIn?: number; fadeOut?: number }>;
+    readonly playback: ReturnType<CubismModelViewer["motionPlayback"]>;
     readonly pose: {
       readonly parameters: readonly CubismParameterValue[];
       readonly parts: readonly CubismPartValue[];
@@ -263,6 +268,7 @@ export class CubismModelViewer {
     model.setDefaultMotionRestartSuppressed(!this.autoIdleMotion);
     this.playback.apply(model);
     model.setEyeBlinkEnabled(this.eyeBlinkEnabled);
+    model.setFrozenPhysics(this.posePhysics);
     model.setMotionClockFrozen(this.poseFrozen);
     model.setAnimationTimeFrozen(this.poseFrozen || this.paused);
     model.setPaused(this.paused);
@@ -362,9 +368,12 @@ export class CubismModelViewer {
    * including physics, Cubism pose fades, blink, harmonic sway, and focus
    * integration. The stage continues drawing the same frozen frame.
    */
-  setPoseFrozen(frozen: boolean): void {
+  setPoseFrozen(frozen: boolean, options: { physics?: boolean } = {}): void {
     const next = Boolean(frozen);
-    if (this.poseFrozen === next) return;
+    const physics = next && options.physics === true;
+    if (this.poseFrozen === next && this.posePhysics === physics) return;
+    this.posePhysics = physics;
+    this.model?.setFrozenPhysics(physics);
     this.poseFrozen = next;
     this.harmonicMotion.setPaused(next || this.paused);
     this.model?.setMotionClockFrozen(next);
@@ -546,6 +555,99 @@ export class CubismModelViewer {
     );
   }
 
+  motionPlayback() {
+    const current = this.model?.viewerMotionPlayback(false);
+    if (!current) return null;
+    return { ...current, loop: this.loopMotionName === current.name };
+  }
+
+  seekMotion(seconds: number): boolean {
+    const current = this.motionPlayback();
+    if (!current || !this.model || !this.ready) return false;
+    return this.seekLoadedMotion(current.name, seconds, current.loop);
+  }
+
+  private seekLoadedMotion(name: string, seconds: number, loop: boolean): boolean {
+    if (
+      !this.model?.seekViewerMotion(name, seconds, loop, {
+        focusX: this.focusX,
+        focusY: this.focusY,
+        overrides: this.effectiveParameterOverrides,
+        blends: this.breathEnabled && !this.poseFrozen ? this.harmonicMotion.current(this.model) : [],
+      })
+    )
+      return false;
+    this.frameClock.reset();
+    this.previousFrameTime = performance.now();
+    return this.captureFrame();
+  }
+
+  playMotionData(
+    name: string,
+    motion3: unknown,
+    options: { loop?: boolean; fadeInSeconds?: number; fadeOutSeconds?: number } = {},
+  ): boolean {
+    if (!this.ready || !this.model) return false;
+    const data = structuredClone(motion3);
+    if (!this.model.registerViewerMotion(name, data, options.fadeInSeconds, options.fadeOutSeconds)) return false;
+    this.customMotions.set(name, { data, fadeIn: options.fadeInSeconds, fadeOut: options.fadeOutSeconds });
+    const loop = options.loop ?? Boolean((data as { Meta?: { Loop?: boolean } }).Meta?.Loop);
+    this.setLoopMotion(loop ? name : null);
+    if (this.paused || this.poseFrozen) return this.seekLoadedMotion(name, 0, loop);
+    return this.model.playMotion(name, options.fadeInSeconds);
+  }
+
+  capturePart(id: string, size: number): HTMLCanvasElement | null {
+    const model = this.model;
+    if (!model || !this.ready) return null;
+    const outputSize = Math.min(1024, safeDimension(size));
+    const side = Math.min(outputSize, this.width, this.height);
+    try {
+      return model.withViewerPart(id, (bounds) => {
+        const canvas = (this.partCanvas ??= this.canvas.ownerDocument.createElement("canvas"));
+        if (canvas.width !== outputSize) canvas.width = outputSize;
+        if (canvas.height !== outputSize) canvas.height = outputSize;
+        const context = canvas.getContext("2d");
+        if (!context) return null;
+        const scale = 1.86 / Math.max(bounds.width, bounds.height);
+        const matrix = new Matrix4();
+        matrix.set(
+          scale,
+          0,
+          0,
+          -(bounds.x + bounds.width / 2) * scale,
+          0,
+          scale,
+          0,
+          -(bounds.y + bounds.height / 2) * scale,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+        );
+        const gl = this.gl;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.disable(gl.SCISSOR_TEST);
+        gl.colorMask(true, true, true, true);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.viewport(0, 0, side, side);
+        gl.bindVertexArray(null);
+        model.draw(matrix, null, [0, 0, side, side], [1, 1, 1, 1]);
+        context.clearRect(0, 0, outputSize, outputSize);
+        context.drawImage(this.canvas, 0, this.height - side, side, side, 0, 0, outputSize, outputSize);
+        return canvas;
+      });
+    } finally {
+      this.gl.viewport(0, 0, this.width, this.height);
+      this.render();
+    }
+  }
+
   prepareMotion(name: string): Promise<boolean> {
     return this.model?.prepareMotion(name) ?? Promise.resolve(false);
   }
@@ -634,11 +736,25 @@ export class CubismModelViewer {
     this.gl.getExtension("WEBGL_lose_context")?.loseContext();
   }
 
+  private manualFrames = false;
+
+  /** Temporarily hand frame pacing to an encoder. The host must release it in finally. */
+  beginManualFrames(): () => void {
+    if (this.manualFrames) throw new Error("A capture is already active");
+    this.manualFrames = true;
+    this.frameClock.reset();
+    return () => {
+      this.manualFrames = false;
+      this.frameClock.reset();
+      this.previousFrameTime = performance.now();
+    };
+  }
+
   private readonly animate = (time: number): void => {
     if (this.destroyed) return;
     const elapsedSeconds = Math.max(0, (time - this.previousFrameTime) / 1000);
     this.previousFrameTime = time;
-    if (this.advanceFrame(elapsedSeconds)) this.captureFrame();
+    if (!this.manualFrames && this.advanceFrame(elapsedSeconds)) this.captureFrame();
     this.animationFrame = requestAnimationFrame(this.animate);
   };
 
@@ -649,7 +765,7 @@ export class CubismModelViewer {
     for (const step of cubismPlaybackSteps(deltaSeconds, this.playback.rate)) {
       // A pose is a temporal snapshot. Do not let physics, Cubism pose fades,
       // blink, or any other model-owned clock move while it is displayed.
-      const effectiveStep = this.poseFrozen ? 0 : step;
+      const effectiveStep = this.poseFrozen && !this.posePhysics ? 0 : step;
       const blends = this.breathEnabled && !this.poseFrozen ? this.harmonicMotion.advance(effectiveStep, model) : [];
       model.update(effectiveStep, {
         focusX: this.focusX,
@@ -781,6 +897,8 @@ export class CubismModelViewer {
 
   private releaseModel(): void {
     this.model?.release();
+    this.customMotions.clear();
+    this.partCanvas = undefined;
     this.model = null;
     this.currentModelBounds = null;
     this.parameterOverrides = {};
@@ -840,6 +958,8 @@ export class CubismModelViewer {
   private readonly handleContextLost = (event: Event): void => {
     event.preventDefault();
     this.recoveryState = {
+      motions: new Map(this.customMotions),
+      playback: this.motionPlayback(),
       parameters: { ...this.parameterOverrides },
       parts: this.parts().filter((part) => this.partOpacityOverrides.has(part.id)),
       loopMotionName: this.loopMotionName,
@@ -879,7 +999,18 @@ export class CubismModelViewer {
             this.partOpacityOverrides.set(part.id, part.opacity);
             this.model.setPartOpacity(part.id, part.opacity);
           }
+          for (const [name, motion] of recovery.motions) {
+            this.model.registerViewerMotion(name, motion.data, motion.fadeIn, motion.fadeOut);
+            this.customMotions.set(name, motion);
+          }
           this.setLoopMotion(recovery.loopMotionName);
+          if (recovery.playback) {
+            const { name, position, loop } = recovery.playback;
+            void this.prepareMotion(name).then((ready) => {
+              if (ready && generation === this.loadGeneration && !this.destroyed)
+                this.seekLoadedMotion(name, position, loop);
+            });
+          }
           this.evaluateWithoutAdvancing();
         }
         this.onContextRestoredCallback?.();

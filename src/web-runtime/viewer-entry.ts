@@ -11,3 +11,9 @@ export {
   type CubismModelViewerOrthographicCapture,
   type CubismOrthographicCaptureMatrix,
 } from "./viewer/CubismCaptureProjection";
+export {
+  ViewerEffectSurface,
+  viewerEffectKeys,
+  type ViewerEffectKey,
+  type ViewerEffects,
+} from "./viewer/ViewerEffects";
