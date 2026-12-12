@@ -56,6 +56,8 @@ export interface CubismModelViewerLoadOptions {
 
 export interface CubismModelViewerOptions {
   readonly canvas: HTMLCanvasElement;
+  /** Host owns the context and submits each manual capture to a framebuffer. */
+  readonly sharedContext?: WebGL2RenderingContext;
   readonly targetFrameRate?: number;
   readonly orthographicCapture?: CubismModelViewerOrthographicCapture;
   readonly frameControl?: "automatic" | "manual";
@@ -109,6 +111,7 @@ function abortError(modelUrl: string): Error {
 export class CubismModelViewer {
   private readonly canvas: HTMLCanvasElement;
   private readonly gl: WebGL2RenderingContext;
+  private readonly shared: boolean;
   private targetFrameRate: number;
   private readonly orthographicCapture?: CubismModelViewerOrthographicCapture;
   private readonly automaticFrameControl: boolean;
@@ -173,6 +176,9 @@ export class CubismModelViewer {
 
   constructor(options: CubismModelViewerOptions) {
     this.canvas = options.canvas;
+    this.shared = !!options.sharedContext;
+    if (this.shared && (options.frameControl !== "manual" || options.sharedContext!.canvas !== this.canvas))
+      throw new Error("Shared Cubism rendering requires manual frames on the host canvas");
     this.targetFrameRate = Math.max(1, finite(options.targetFrameRate, DEFAULT_TARGET_FRAME_RATE));
     this.orthographicCapture = options.orthographicCapture;
     this.automaticFrameControl = options.frameControl !== "manual";
@@ -181,18 +187,20 @@ export class CubismModelViewer {
     this.onContextRestoredCallback = options.onContextRestored;
     this.onError = options.onError;
 
-    const context = this.canvas.getContext("webgl2", {
-      alpha: true,
-      antialias: true,
-      depth: false,
-      premultipliedAlpha: true,
-      powerPreference: "high-performance",
-      preserveDrawingBuffer: false,
-      stencil: false,
-    });
+    const context =
+      options.sharedContext ??
+      this.canvas.getContext("webgl2", {
+        alpha: true,
+        antialias: true,
+        depth: false,
+        premultipliedAlpha: true,
+        powerPreference: "high-performance",
+        preserveDrawingBuffer: false,
+        stencil: false,
+      });
     if (!context) throw new Error("The Live2D model viewer requires WebGL2");
     this.gl = context;
-    this.gl.clearColor(0, 0, 0, 0);
+    if (!this.shared) this.gl.clearColor(0, 0, 0, 0);
     this.acquireShaderContext();
     this.canvas.addEventListener("webglcontextlost", this.handleContextLost, false);
     this.canvas.addEventListener("webglcontextrestored", this.handleContextRestored, false);
@@ -291,7 +299,7 @@ export class CubismModelViewer {
     this.loadOptions = null;
     this.recoveryState = null;
     this.releaseModel();
-    this.clear();
+    if (!this.shared) this.clear();
   }
 
   setSize(pixelWidth: number, pixelHeight: number): void {
@@ -300,6 +308,10 @@ export class CubismModelViewer {
     if (this.width === width && this.height === height) return;
     this.width = width;
     this.height = height;
+    if (this.shared) {
+      this.updateProjection();
+      return;
+    }
     if (this.canvas.width !== width) this.canvas.width = width;
     if (this.canvas.height !== height) this.canvas.height = height;
     this.gl.viewport(0, 0, width, height);
@@ -476,6 +488,7 @@ export class CubismModelViewer {
    * WebGL buffer is only readable inside the callback.
    */
   captureSupersampled(scale: number, copy: (canvas: HTMLCanvasElement) => void): boolean {
+    if (this.shared) return false;
     if (!this.model || this.contextLost || this.renderFaulted || this.destroyed) return false;
     const restoreWidth = this.width;
     const restoreHeight = this.height;
@@ -617,6 +630,7 @@ export class CubismModelViewer {
   }
 
   capturePart(id: string, size: number): HTMLCanvasElement | null {
+    if (this.shared) return null;
     const model = this.model;
     if (!model || !this.ready) return null;
     const outputSize = Math.min(1024, safeDimension(size));
@@ -693,7 +707,7 @@ export class CubismModelViewer {
     if (this.destroyed) return false;
     const elapsed = Math.max(0, finite(elapsedSeconds));
     const focusChanged = this.poseFrozen ? false : this.advanceFocus(elapsed);
-    const deltaSeconds = this.frameClock.advance(elapsed, this.targetFrameRate);
+    const deltaSeconds = this.shared ? elapsed || null : this.frameClock.advance(elapsed, this.targetFrameRate);
     if (this.contextLost || this.renderFaulted) return false;
     try {
       if (this.model && deltaSeconds != null) {
@@ -720,10 +734,11 @@ export class CubismModelViewer {
   }
 
   /** Draw the current model state after a host-controlled batch update. */
-  captureFrame(notify = true): boolean {
+  captureFrame(notify = true, framebuffer?: WebGLFramebuffer): boolean {
+    if (this.shared !== !!framebuffer) return false;
     if (!this.model || this.contextLost || this.renderFaulted || this.destroyed) return false;
     try {
-      this.render();
+      this.render(framebuffer);
       if (notify) this.onFrame?.();
       return true;
     } catch (error) {
@@ -752,7 +767,7 @@ export class CubismModelViewer {
     this.releaseShaderContext();
     // The viewer owns this context. Relinquish it eagerly so repeated editor
     // previews do not accumulate browser WebGL contexts.
-    this.gl.getExtension("WEBGL_lose_context")?.loseContext();
+    if (!this.shared) this.gl.getExtension("WEBGL_lose_context")?.loseContext();
   }
 
   private manualFrames = false;
@@ -781,17 +796,23 @@ export class CubismModelViewer {
     const model = this.model;
     if (!model) return;
     const overrides = this.effectiveParameterOverrides;
-    for (const step of cubismPlaybackSteps(deltaSeconds, this.playback.rate)) {
+    const steps = cubismPlaybackSteps(deltaSeconds, this.playback.rate);
+    for (let i = 0; i < steps.length; i++) {
+      const step = steps[i]!;
       // A pose is a temporal snapshot. Do not let physics, Cubism pose fades,
       // blink, or any other model-owned clock move while it is displayed.
       const effectiveStep = this.poseFrozen && !this.posePhysics ? 0 : step;
       const blends = this.breathEnabled && !this.poseFrozen ? this.harmonicMotion.advance(effectiveStep, model) : [];
-      model.update(effectiveStep, {
-        focusX: this.focusX,
-        focusY: this.focusY,
-        overrides,
-        blends,
-      });
+      model.update(
+        effectiveStep,
+        {
+          focusX: this.focusX,
+          focusY: this.focusY,
+          overrides,
+          blends,
+        },
+        i === steps.length - 1,
+      );
     }
   }
 
@@ -896,17 +917,18 @@ export class CubismModelViewer {
     );
   }
 
-  private render(): void {
+  private render(framebuffer: WebGLFramebuffer | null = null): void {
+    if (this.shared && !framebuffer) return;
     const model = this.model;
     if (!model || this.contextLost || this.gl.isContextLost()) return;
-    this.clear();
+    this.clear(framebuffer);
     this.gl.bindVertexArray(null);
-    model.draw(this.mvp, null, [0, 0, this.width, this.height], [1, 1, 1, 1]);
+    model.draw(this.mvp, framebuffer, [0, 0, this.width, this.height], [1, 1, 1, 1]);
   }
 
-  private clear(): void {
+  private clear(framebuffer: WebGLFramebuffer | null = null): void {
     if (this.contextLost || this.gl.isContextLost()) return;
-    this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, null);
+    this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, framebuffer);
     this.gl.disable(this.gl.SCISSOR_TEST);
     this.gl.colorMask(true, true, true, true);
     const [red, green, blue, alpha] = this.clearColor;

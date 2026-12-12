@@ -1511,7 +1511,8 @@ export class AdvCubismModel extends CubismUserModel implements StoryCharacterMod
     }
   }
 
-  update(deltaSeconds: number, frame: CubismParameterFrame): void {
+  /** Substeps advance motion and physics, only the presented pose needs vertex deformation. */
+  update(deltaSeconds: number, frame: CubismParameterFrame, deform = true): void {
     if (!this.isOperational) return;
     this.retryRequestedResources();
     if (this.animationTimeFrozen && this.frozenParameters) {
@@ -1530,7 +1531,7 @@ export class AdvCubismModel extends CubismUserModel implements StoryCharacterMod
           if (Object.hasOwn(frame.overrides, id)) this.setParameter(id, frame.overrides[id]);
         }
       }
-      this._model.update();
+      if (deform) this._model.update();
       this.updateSerialValue += 1;
       return;
     }
@@ -1628,7 +1629,7 @@ export class AdvCubismModel extends CubismUserModel implements StoryCharacterMod
     for (const [index, opacity] of this.partOpacityOverrides) {
       this._model.setPartOpacityByIndex(index, opacity);
     }
-    this._model.update();
+    if (deform) this._model.update();
     this.updateSerialValue += 1;
 
     // Live2DCharacterController.OnUpdate calls HandlingLoopMotion as soon as
