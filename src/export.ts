@@ -12,6 +12,8 @@ export interface CubismExportProgress {
 export interface ExportCubismModelOptions {
   readonly modelUrl: string;
   readonly name?: string;
+  /** Put the descriptor and its relative resources under one directory named after the model. */
+  readonly includeRootDirectory?: boolean;
   readonly signal?: AbortSignal;
   readonly load?: (url: string, signal?: AbortSignal) => Promise<Uint8Array>;
   readonly onProgress?: (progress: CubismExportProgress) => void;
@@ -378,6 +380,7 @@ const compressArchive = (files: AsyncZippable, signal: AbortSignal): Promise<Uin
 export const exportCubismModel = async ({
   modelUrl,
   name,
+  includeRootDirectory = false,
   signal,
   load = defaultLoad,
   onProgress,
@@ -473,16 +476,14 @@ export const exportCubismModel = async ({
     }
 
     const archiveFiles: AsyncZippable = Object.create(null);
+    const prefix = includeRootDirectory ? `${rootName}/` : "";
     const descriptorBytes = new TextEncoder().encode(JSON.stringify(descriptor, null, 2));
-    archiveFiles[descriptorPath] = [descriptorBytes, { level: 6 }];
+    archiveFiles[prefix + descriptorPath] = [descriptorBytes, { level: 6 }];
     for (const resource of resources) {
       if (!resource.bytes) throw new Error(`Cubism resource was not loaded: ${resource.fetchUrl}`);
-      if (hasOwn(archiveFiles, resource.archivePath))
-        throw new Error(`Duplicate archive path: ${resource.archivePath}`);
-      archiveFiles[resource.archivePath] = [
-        resource.bytes,
-        { level: isAlreadyCompressed(resource.archivePath) ? 0 : 6 },
-      ];
+      const path = prefix + resource.archivePath;
+      if (hasOwn(archiveFiles, path)) throw new Error(`Duplicate archive path: ${path}`);
+      archiveFiles[path] = [resource.bytes, { level: isAlreadyCompressed(resource.archivePath) ? 0 : 6 }];
     }
     for (const path of Object.keys(archiveFiles)) {
       if (!isSafeArchivePath(path)) throw new Error(`Unsafe archive path: ${path}`);
